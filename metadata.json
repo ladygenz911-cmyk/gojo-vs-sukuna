@@ -1,0 +1,6 @@
+{
+  "name": "Shinjuku VFX Studio",
+  "description": "Frame-by-frame anime VFX analysis, 60fps Canvas recreation engine, and YouTube/TikTok MP4 exporter for Gojo vs Sukuna.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
