@@ -1,8 +1,15 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Download, Film, FileCode2, Loader2, Music, X } from 'lucide-react';
+import { CheckCircle2, Download, Film, FileCode2, Loader2, Music, Share2, X } from 'lucide-react';
 import { TOTAL_DURATION_SEC } from '../data/timelineData';
 import { renderSceneFrame } from '../engine/sceneRenderer';
 import { VfxAudioEngine } from '../engine/vfxAudio';
+import {
+  canUseNativeFileShare,
+  fetchVerifiedMp4Blob,
+  shareMp4FileNative,
+  triggerSameOriginBlobDownload,
+  type VerifiedMp4Download,
+} from '../utils/mp4Download';
 import {
   computeCompactBitrates,
   formatTimestamp,
@@ -48,16 +55,6 @@ interface JobStatusPayload {
   error?: string;
 }
 
-function triggerFileDownload(url: string, filename: string): void {
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.rel = 'noopener';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-}
-
 export function ExportModal({
   open,
   onClose,
@@ -80,6 +77,15 @@ export function ExportModal({
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [readyDownload, setReadyDownload] = useState<ReadyDownload | null>(null);
+  const [verifiedPreview, setVerifiedPreview] = useState<VerifiedMp4Download | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (verifiedPreview?.blobUrl) {
+        URL.revokeObjectURL(verifiedPreview.blobUrl);
+      }
+    };
+  }, [verifiedPreview]);
 
   useEffect(() => {
     if (!open) return;
@@ -91,6 +97,40 @@ export function ExportModal({
   }, [open, rendering, onClose]);
 
   if (!open) return null;
+
+  const handleQuickDirectDownload = async (format: 'youtube' | 'tiktok') => {
+    if (rendering) return;
+    setErrorMessage('');
+    setReadyDownload(null);
+    setRendering(true);
+    setProgressPct(2);
+    const filename =
+      format === 'tiktok'
+        ? 'gojo-vs-sukuna-recreation-tiktok-9x16.mp4'
+        : 'gojo-vs-sukuna-recreation-youtube-16x9.mp4';
+    setStatusMessage(
+      format === 'tiktok'
+        ? 'Rendering/fetching our 9:16 VFX Recreation MP4...'
+        : 'Downloading our 16:9 VFX Recreation MP4...'
+    );
+    try {
+      const verified = await fetchVerifiedMp4Blob(
+        `/api/download-mp4?format=${format}`,
+        filename,
+        (pct) => {
+          setProgressPct(pct);
+          setStatusMessage(`Downloading verified Recreation MP4 (${pct}%)...`);
+        }
+      );
+      setVerifiedPreview(verified);
+      setStatusMessage(`Recreation MP4 ready (${verified.sizeMb} MB). Saving ${verified.filename}...`);
+      triggerSameOriginBlobDownload(verified.blobUrl, verified.filename);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Download failed.');
+    } finally {
+      setRendering(false);
+    }
+  };
 
   const chosenClip = CLIP_PRESETS[selectedClipIdx] ?? CLIP_PRESETS[0];
   const targetAspect: AspectPreset = platformPreset === 'tiktok' ? '9:16' : '16:9';
@@ -204,8 +244,13 @@ export function ExportModal({
       const { jobId } = (await startResp.json()) as { jobId: string };
       const ready = await waitForJobReady(jobId, 'Encoding compact H.264 MP4');
       setReadyDownload(ready);
-      setStatusMessage(`MP4 ready (${ready.sizeMb} MB). Downloading ${ready.filename}...`);
-      triggerFileDownload(ready.url, ready.filename);
+      setStatusMessage(`Verifying MP4 (${ready.sizeMb} MB) for device playback...`);
+      const verified = await fetchVerifiedMp4Blob(ready.url, ready.filename, (pct) => {
+        setProgressPct(pct);
+      });
+      setVerifiedPreview(verified);
+      setStatusMessage(`Verified MP4 ready (${verified.sizeMb} MB). Saving ${verified.filename}...`);
+      triggerSameOriginBlobDownload(verified.blobUrl, verified.filename);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Source MP4 export failed.');
     } finally {
@@ -217,146 +262,44 @@ export function ExportModal({
     setErrorMessage('');
     setReadyDownload(null);
     setRendering(true);
-    setProgressPct(0);
+    setProgressPct(4);
     setStatusMessage(
-      `Initializing ${sizeMode === 'compact' ? 'WhatsApp/GitHub compact' : '720p HD'} capture${
-        useOriginalAudio ? ' + Original Song' : ''
-      }...`
+      `Rendering ${sizeMode === 'compact' ? 'WhatsApp-ready' : '720p HD'} ${
+        platformPreset === 'tiktok' ? '9:16' : '16:9'
+      } VFX Recreation${useOriginalAudio ? ' + Judas Song' : ''}...`
     );
 
     try {
-      const { width, height } = getCanvasResolution(targetAspect, sizeMode === 'compact' ? 'compact' : 'hd');
-      const offscreen = document.createElement('canvas');
-      offscreen.width = width;
-      offscreen.height = height;
-      const ctx = offscreen.getContext('2d');
-      if (!ctx) throw new Error('Unable to create offscreen 2D canvas context.');
-
-      const startSec = chosenClip.start;
-      const endSec = chosenClip.end;
-      const totalSpan = Math.max(1, endSec - startSec);
-      const fps = sizeMode === 'compact' && totalSpan > 120 ? 24 : 30;
-      const videoStream = offscreen.captureStream(fps);
-      const tracks = [...videoStream.getVideoTracks()];
-      if (!useOriginalAudio) {
-        const audioStream = audioEngine.getCaptureStream();
-        if (audioStream) {
-          tracks.push(...audioStream.getAudioTracks());
-        }
-      }
-      const combined = new MediaStream(tracks);
-
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
-        ? 'video/webm;codecs=vp8,opus'
-        : 'video/webm';
-
-      // Keep browser WebM lightweight so chunk uploads finish fast
-      const recorder = new MediaRecorder(combined, {
-        mimeType,
-        videoBitsPerSecond: sizeMode === 'compact' ? 950_000 : 1_800_000,
-      });
-
-      const chunks: Blob[] = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunks.push(ev.data);
-      };
-
-      const recordedBlob = await new Promise<Blob>((resolve, reject) => {
-        recorder.onerror = () => reject(new Error('Browser MediaRecorder failed during capture.'));
-        recorder.onstop = () => {
-          resolve(new Blob(chunks, { type: 'video/webm' }));
-        };
-
-        recorder.start(250);
-        const t0 = performance.now();
-        let simTime = startSec;
-
-        const step = () => {
-          const elapsed = (performance.now() - t0) / 1000;
-          simTime = startSec + elapsed;
-          if (simTime >= endSec) {
-            setProgressPct(100);
-            recorder.stop();
-            return;
-          }
-
-          const scene = getSceneAtTime(simTime);
-          if (!useOriginalAudio) {
-            audioEngine.updatePlayback(
-              simTime,
-              scene.id,
-              scene.bpm,
-              true,
-              scene.hasImpactFlash,
-              scene.rendererId
-            );
-          }
-          renderSceneFrame(ctx, width, height, {
-            timeSec: simTime,
-            scene,
-            cameraShakeEnabled: shakeEnabled,
-            mangaBwEnabled,
-            aspect: targetAspect,
-            showCaptions: captionsEnabled,
-          });
-
-          const pct = Math.min(99, Math.round(((simTime - startSec) / totalSpan) * 100));
-          setProgressPct(pct);
-          setStatusMessage(
-            `Capturing scene frames (${formatTimestamp(simTime, true)} / ${formatTimestamp(endSec, true)})...`
-          );
-          requestAnimationFrame(step);
-        };
-
-        requestAnimationFrame(step);
-      });
-
-      // Upload in <= 3 MB chunks so Cloud Run payload limits never fail at the end
-      const initResp = await fetch('/api/mp4-job/init', { method: 'POST' });
-      if (!initResp.ok) throw new Error('Unable to initialize MP4 upload job.');
-      const { jobId } = (await initResp.json()) as { jobId: string };
-
-      const CHUNK_SIZE = 3 * 1024 * 1024;
-      const totalChunks = Math.max(1, Math.ceil(recordedBlob.size / CHUNK_SIZE));
-      for (let i = 0; i < totalChunks; i++) {
-        const slice = recordedBlob.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-        setProgressPct(Math.round(((i + 1) / totalChunks) * 100));
-        setStatusMessage(`Uploading chunk ${i + 1} / ${totalChunks} safely...`);
-        const upResp = await fetch(`/api/mp4-job/chunk/${encodeURIComponent(jobId)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: slice,
-        });
-        if (!upResp.ok) {
-          throw new Error(`Chunk upload ${i + 1} failed (${upResp.status}).`);
-        }
-      }
-
-      setProgressPct(5);
-      setStatusMessage(
-        useOriginalAudio
-          ? 'Muxing original Judas song & encoding compact MP4...'
-          : 'Encoding compact YouTube/TikTok H.264 MP4...'
-      );
-      const startConvResp = await fetch(`/api/mp4-job/start/${encodeURIComponent(jobId)}`, {
+      const startResp = await fetch('/api/recreation-mp4-job', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           aspect: targetAspect,
           sizeMode,
-          startSec,
-          durationSec: totalSpan,
+          start: chosenClip.start,
+          end: chosenClip.end,
+          shake: shakeEnabled,
+          bw: mangaBwEnabled,
+          captions: captionsEnabled,
           useOriginalAudio,
         }),
       });
-      if (!startConvResp.ok) throw new Error('Failed to start MP4 conversion.');
-
-      const ready = await waitForJobReady(jobId, 'Encoding compact H.264 MP4');
+      if (!startResp.ok) {
+        const err = (await startResp.json().catch(() => ({}))) as { error?: string };
+        throw new Error(err.error || `Failed to start recreation render (${startResp.status})`);
+      }
+      const { jobId } = (await startResp.json()) as { jobId: string };
+      const ready = await waitForJobReady(jobId, 'Rendering VFX Recreation MP4');
       setReadyDownload(ready);
-      setStatusMessage(`MP4 ready (${ready.sizeMb} MB). Downloading ${ready.filename}...`);
-      triggerFileDownload(ready.url, ready.filename);
+      setStatusMessage(`Verifying Recreation MP4 (${ready.sizeMb} MB)...`);
+      const verified = await fetchVerifiedMp4Blob(ready.url, ready.filename, (pct) => {
+        setProgressPct(pct);
+      });
+      setVerifiedPreview(verified);
+      setStatusMessage(`Recreation MP4 ready (${verified.sizeMb} MB). Saving ${verified.filename}...`);
+      triggerSameOriginBlobDownload(verified.blobUrl, verified.filename);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Export failed.');
+      setErrorMessage(err instanceof Error ? err.message : 'Recreation export failed.');
     } finally {
       setRendering(false);
     }
@@ -373,10 +316,10 @@ export function ExportModal({
         <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-4">
           <div>
             <h2 id="export-modal-title" className="font-display text-2xl font-bold text-white">
-              Direct Download MP4 (YouTube · TikTok · WhatsApp)
+              Download VFX Recreation MP4 (YouTube · TikTok · WhatsApp)
             </h2>
             <p className="mt-1 text-sm text-zinc-400">
-              1-click direct MP4 downloads (~8–9 MB for the full 05:50 fight with Judas song)—ready for WhatsApp, TikTok &amp; YouTube.
+              1-click download of our recreated Gojo vs Sukuna anime VFX video (~10–11 MB with Judas song)—ready for WhatsApp, mobile, TikTok &amp; YouTube.
             </p>
           </div>
           <button
@@ -390,26 +333,97 @@ export function ExportModal({
           </button>
         </div>
 
-        {/* Direct 1-Click MP4 Downloads */}
+        {/* Direct 1-Click Verified Recreation MP4 Downloads */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <a
-            href="/api/download-mp4?format=youtube"
-            download="gojo-vs-sukuna-youtube-16x9.mp4"
-            className="flex items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-rose-500"
+          <button
+            type="button"
+            disabled={rendering}
+            onClick={() => void handleQuickDirectDownload('youtube')}
+            className="cursor-pointer flex items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-rose-500 disabled:opacity-60"
           >
-            <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>Download YouTube 16:9 (8.3 MB)</span>
-          </a>
+            {rendering ? (
+              <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
+            ) : (
+              <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+            )}
+            <span>Download YouTube Recreation 16:9 (~11 MB)</span>
+          </button>
 
-          <a
-            href="/api/download-mp4?format=tiktok"
-            download="gojo-vs-sukuna-tiktok-9x16.mp4"
-            className="flex items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-sky-500"
+          <button
+            type="button"
+            disabled={rendering}
+            onClick={() => void handleQuickDirectDownload('tiktok')}
+            className="cursor-pointer flex items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-sky-500 disabled:opacity-60"
           >
-            <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>Download TikTok 9:16 (~9 MB)</span>
-          </a>
+            {rendering ? (
+              <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
+            ) : (
+              <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+            )}
+            <span>Download TikTok Recreation 9:16 (~11 MB)</span>
+          </button>
         </div>
+
+        {(rendering || statusMessage || errorMessage) && !showAdvanced && (
+          <div className="space-y-2">
+            {rendering && (
+              <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                <div
+                  className="h-full bg-emerald-500 transition-all duration-300"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            )}
+            {statusMessage && (
+              <div className="rounded-lg border border-white/10 bg-zinc-900/70 px-3.5 py-2 text-xs text-zinc-300 font-mono-tabular">
+                {statusMessage}
+              </div>
+            )}
+            {errorMessage && (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+                {errorMessage}
+              </div>
+            )}
+          </div>
+        )}
+
+        {verifiedPreview && (
+          <div className="space-y-3 rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-emerald-200">
+                <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
+                <span>
+                  Playable MP4 Verified: <strong>{verifiedPreview.filename}</strong> ({verifiedPreview.sizeMb} MB)
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {canUseNativeFileShare(verifiedPreview.blob, verifiedPreview.filename) && (
+                  <button
+                    type="button"
+                    onClick={() => void shareMp4FileNative(verifiedPreview.blob, verifiedPreview.filename)}
+                    className="cursor-pointer flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                  >
+                    <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Share / Save to Phone</span>
+                  </button>
+                )}
+                <a
+                  href={verifiedPreview.blobUrl}
+                  download={verifiedPreview.filename}
+                  className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                >
+                  Save MP4 ({verifiedPreview.sizeMb} MB)
+                </a>
+              </div>
+            </div>
+            <video
+              src={verifiedPreview.blobUrl}
+              controls
+              playsInline
+              className="w-full max-h-56 rounded-lg bg-black object-contain"
+            />
+          </div>
+        )}
 
         {/* Toggle for Custom Clips / 60fps Canvas Render */}
         <div className="border-t border-white/10 pt-3">

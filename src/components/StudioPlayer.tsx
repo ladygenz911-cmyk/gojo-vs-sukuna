@@ -1,9 +1,10 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Captions,
   Contrast,
   Download,
+  Loader2,
   Monitor,
   Music,
   Pause,
@@ -16,6 +17,7 @@ import {
 import { TIMELINE_SCENES, TOTAL_DURATION_SEC, type TimelineScene } from '../data/timelineData';
 import { renderSceneFrame } from '../engine/sceneRenderer';
 import { VfxAudioEngine } from '../engine/vfxAudio';
+import { fetchVerifiedMp4Blob, triggerSameOriginBlobDownload } from '../utils/mp4Download';
 import { formatTimestamp, getCanvasResolution, getSceneAtTime, type AspectPreset } from '../utils/timelineValidation';
 
 const SOURCE_VIDEO_SRC =
@@ -87,6 +89,8 @@ export function StudioPlayer({
 }: StudioPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const originalAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [directDownloadingPct, setDirectDownloadingPct] = useState<number | null>(null);
+  const [directDownloadError, setDirectDownloadError] = useState('');
   const stateRef = useRef({
     currentTime,
     isPlaying,
@@ -111,6 +115,30 @@ export function StudioPlayer({
 
   const activeScene: TimelineScene = getSceneAtTime(currentTime);
   const { width: canvasWidth, height: canvasHeight } = getCanvasResolution(aspect, 'preview');
+
+  const handleDirectDownload = async (format: 'youtube' | 'tiktok' | 'reference') => {
+    if (directDownloadingPct !== null) return;
+    setDirectDownloadError('');
+    setDirectDownloadingPct(1);
+    const filename =
+      format === 'reference'
+        ? 'gojo-vs-sukuna-original-reference.mp4'
+        : format === 'tiktok'
+        ? 'gojo-vs-sukuna-recreation-tiktok-9x16.mp4'
+        : 'gojo-vs-sukuna-recreation-youtube-16x9.mp4';
+    const url =
+      format === 'reference' ? '/api/export-source-mp4' : `/api/download-mp4?format=${format}`;
+    try {
+      const result = await fetchVerifiedMp4Blob(url, filename, (pct) => setDirectDownloadingPct(pct));
+      triggerSameOriginBlobDownload(result.blobUrl, result.filename);
+      setTimeout(() => URL.revokeObjectURL(result.blobUrl), 60_000);
+    } catch (err) {
+      setDirectDownloadError(err instanceof Error ? err.message : 'Download failed.');
+      onOpenExportModal();
+    } finally {
+      setDirectDownloadingPct(null);
+    }
+  };
 
   // Sync original uploaded AMV song + SFX (/api/original-audio.m4a) with timeline
   useEffect(() => {
@@ -305,13 +333,14 @@ export function StudioPlayer({
               className="h-full w-full flex-1 object-contain bg-black"
             />
             <div className="flex items-center justify-between border-t border-white/10 bg-[#111116] px-4 py-2 text-xs text-zinc-400">
-              <span>Original Reference MP4 (480p · 30fps · 05:50.1)</span>
-              <a
-                href="/api/export-source-mp4?preset=original"
-                className="font-medium text-rose-400 hover:text-rose-300"
+              <span>Original Reference MP4 (05:50.1 · 8.5 MB · Universal Baseline H.264)</span>
+              <button
+                type="button"
+                onClick={() => void handleDirectDownload('reference')}
+                className="cursor-pointer font-medium text-rose-400 hover:text-rose-300"
               >
-                Download Original MP4
-              </a>
+                Download Original Uploaded MP4
+              </button>
             </div>
           </div>
         )}
@@ -448,14 +477,23 @@ export function StudioPlayer({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <a
-              href={aspect === '9:16' ? '/api/download-mp4?format=tiktok' : '/api/download-mp4?format=youtube'}
-              download={aspect === '9:16' ? 'gojo-vs-sukuna-tiktok-9x16.mp4' : 'gojo-vs-sukuna-youtube-16x9.mp4'}
-              className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              disabled={directDownloadingPct !== null}
+              onClick={() => void handleDirectDownload(aspect === '9:16' ? 'tiktok' : 'youtube')}
+              className="cursor-pointer flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-70 whitespace-nowrap shrink-0"
             >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Download {aspect === '9:16' ? 'TikTok' : 'YouTube'} MP4 (~8.5 MB)</span>
-            </a>
+              {directDownloadingPct !== null ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>
+                {directDownloadingPct !== null
+                  ? `Downloading MP4 (${directDownloadingPct}%)...`
+                  : `Download ${aspect === '9:16' ? 'TikTok' : 'YouTube'} Recreation MP4 (~11 MB)`}
+              </span>
+            </button>
             <button
               type="button"
               onClick={onOpenExportModal}
@@ -465,6 +503,11 @@ export function StudioPlayer({
             </button>
           </div>
         </div>
+        {directDownloadError && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            {directDownloadError}
+          </div>
+        )}
       </div>
 
       {/* Key Beat & Scene-Jump Buttons */}

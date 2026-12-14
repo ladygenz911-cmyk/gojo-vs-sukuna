@@ -11,6 +11,9 @@ const SOURCE_VIDEO_PATH = path.resolve(
   process.cwd(),
   'public/assets/aistudio/GOJO_VS_SUKUNA_FULL_FIGHT_AMV___ENDING_SCENE_4K___LADY_GAGA_-_JUDAS_17388ade.mp4'
 );
+const RECREATION_16X9_PATH = path.resolve(process.cwd(), 'public/assets/shinjuku-recreation-16x9.mp4');
+const RENDER_SCRIPT_PATH = path.resolve(process.cwd(), 'scripts/renderRecreation.ts');
+const TSX_BIN_PATH = path.resolve(process.cwd(), 'node_modules/.bin/tsx');
 
 interface ExportJob {
   id: string;
@@ -29,9 +32,9 @@ interface ExportJob {
 
 const exportJobs = new Map<string, ExportJob>();
 const ORIGINAL_AUDIO_CACHE_PATH = path.join(os.tmpdir(), 'shinjuku-original-audio.m4a');
-const TIKTOK_MP4_CACHE_PATH = path.join(os.tmpdir(), 'shinjuku-tiktok-9x16.mp4');
+const TIKTOK_RECREATION_CACHE_PATH = path.join(os.tmpdir(), 'shinjuku-recreation-9x16.mp4');
 let originalAudioPromise: Promise<string> | null = null;
-let tiktokMp4Promise: Promise<string> | null = null;
+let tiktokRecreationPromise: Promise<string> | null = null;
 
 function notifyJob(job: ExportJob): void {
   for (const listener of job.listeners) {
@@ -91,66 +94,67 @@ function ensureOriginalAudioExtracted(): Promise<string> {
   return originalAudioPromise;
 }
 
-function ensureTikTokMp4Cached(): Promise<string> {
-  if (fs.existsSync(TIKTOK_MP4_CACHE_PATH) && fs.statSync(TIKTOK_MP4_CACHE_PATH).size > 100_000) {
-    return Promise.resolve(TIKTOK_MP4_CACHE_PATH);
-  }
-  if (tiktokMp4Promise) return tiktokMp4Promise;
+function runRecreationRenderer(
+  args: string[],
+  onProgress?: (pct: number) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cmd = fs.existsSync(TSX_BIN_PATH) ? TSX_BIN_PATH : 'npx';
+    const cmdArgs = fs.existsSync(TSX_BIN_PATH)
+      ? [RENDER_SCRIPT_PATH, ...args]
+      : ['--yes', 'tsx', RENDER_SCRIPT_PATH, ...args];
+    const proc = spawn(cmd, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
 
-  const tmpOut = `${TIKTOK_MP4_CACHE_PATH}.tmp.mp4`;
-  tiktokMp4Promise = new Promise((resolve, reject) => {
-    const proc = spawn(
-      'ffmpeg',
-      [
-        '-y',
-        '-i',
-        SOURCE_VIDEO_PATH,
-        '-filter_complex',
-        '[0:v]fps=24,scale=72:128:force_original_aspect_ratio=increase,crop=72:128,boxblur=4:2,scale=360:640,eq=brightness=-0.12[bg];[0:v]fps=24,scale=360:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1',
-        '-c:v',
-        'libx264',
-        '-preset',
-        'superfast',
-        '-threads',
-        '0',
-        '-b:v',
-        '155k',
-        '-maxrate',
-        '180k',
-        '-bufsize',
-        '310k',
-        '-pix_fmt',
-        'yuv420p',
-        '-c:a',
-        'copy',
-        '-movflags',
-        '+faststart',
-        tmpOut,
-      ],
-      { stdio: ['ignore', 'ignore', 'pipe'] }
-    );
-    let err = '';
-    proc.stderr.on('data', (c: Buffer) => {
-      err += c.toString();
-      if (err.length > 4000) err = err.slice(-4000);
-    });
-    proc.on('error', (e) => {
-      tiktokMp4Promise = null;
-      reject(e);
-    });
-    proc.on('close', (code) => {
-      if (code === 0 && fs.existsSync(tmpOut)) {
-        fs.renameSync(tmpOut, TIKTOK_MP4_CACHE_PATH);
-        resolve(TIKTOK_MP4_CACHE_PATH);
-      } else {
-        tiktokMp4Promise = null;
-        fs.rmSync(tmpOut, { force: true });
-        reject(new Error(`TikTok MP4 preparation failed (${code}): ${err.slice(-300)}`));
+    proc.stdout.on('data', (c: Buffer) => {
+      const lines = c.toString().split(/\r?\n/);
+      for (const line of lines) {
+        if (line.startsWith('PROGRESS:')) {
+          const pct = Number(line.slice('PROGRESS:'.length));
+          if (Number.isFinite(pct) && onProgress) onProgress(pct);
+        }
       }
     });
-  });
 
-  return tiktokMp4Promise;
+    proc.stderr.on('data', (c: Buffer) => {
+      stderr += c.toString();
+      if (stderr.length > 4000) stderr = stderr.slice(-4000);
+    });
+
+    proc.on('error', reject);
+    proc.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`Recreation render failed (${code}): ${stderr.slice(-400)}`));
+    });
+  });
+}
+
+function ensureTikTokRecreationCached(): Promise<string> {
+  if (
+    fs.existsSync(TIKTOK_RECREATION_CACHE_PATH) &&
+    fs.statSync(TIKTOK_RECREATION_CACHE_PATH).size > 200_000
+  ) {
+    return Promise.resolve(TIKTOK_RECREATION_CACHE_PATH);
+  }
+  if (tiktokRecreationPromise) return tiktokRecreationPromise;
+
+  tiktokRecreationPromise = runRecreationRenderer([
+    '--aspect',
+    '9:16',
+    '--sizeMode',
+    'compact',
+    '--audioSource',
+    SOURCE_VIDEO_PATH,
+    '--out',
+    TIKTOK_RECREATION_CACHE_PATH,
+  ])
+    .then(() => TIKTOK_RECREATION_CACHE_PATH)
+    .catch((err) => {
+      tiktokRecreationPromise = null;
+      throw err;
+    });
+
+  return tiktokRecreationPromise;
 }
 
 // Periodically clean up completed/expired temp jobs older than 20 minutes
@@ -308,6 +312,12 @@ async function startServer() {
       targetFilter,
       '-c:v',
       'libx264',
+      '-profile:v',
+      'baseline',
+      '-level',
+      '3.1',
+      '-bf',
+      '0',
       '-preset',
       'superfast',
       '-threads',
@@ -324,6 +334,10 @@ async function startServer() {
       'aac',
       '-b:a',
       `${audioKbps}k`,
+      '-ar',
+      '44100',
+      '-ac',
+      '2',
       '-movflags',
       '+faststart',
       '-progress',
@@ -422,6 +436,12 @@ async function startServer() {
     args.push(
       '-c:v',
       'libx264',
+      '-profile:v',
+      'baseline',
+      '-level',
+      '3.1',
+      '-bf',
+      '0',
       '-preset',
       'superfast',
       '-threads',
@@ -438,6 +458,10 @@ async function startServer() {
       'aac',
       '-b:a',
       `${audioKbps}k`,
+      '-ar',
+      '44100',
+      '-ac',
+      '2',
       '-movflags',
       '+faststart',
       '-progress',
@@ -460,6 +484,86 @@ async function startServer() {
       .catch((err) => {
         job.status = 'error';
         job.error = err instanceof Error ? err.message : 'Failed to prepare MP4.';
+        notifyJob(job);
+      });
+
+    res.json({ jobId: id, status: job.status });
+  });
+
+  // 4B. Fast server-side Recreation MP4 job (renders OUR VFX engine directly at 120+ fps)
+  app.post('/api/recreation-mp4-job', express.json(), (req, res) => {
+    const aspect = req.body?.aspect === '9:16' ? '9:16' : '16:9';
+    const sizeMode = req.body?.sizeMode === 'hd' ? 'hd' : 'compact';
+    const rawStart = Number(req.body?.start ?? 0);
+    const rawEnd = Number(req.body?.end ?? 350.1);
+    const startSec = Number.isFinite(rawStart) ? Math.max(0, Math.min(349, rawStart)) : 0;
+    const endSec = Number.isFinite(rawEnd) ? Math.max(startSec + 1, Math.min(350.1, rawEnd)) : 350.1;
+    const shake = req.body?.shake !== false;
+    const bw = req.body?.bw === true;
+    const captions = req.body?.captions !== false;
+    const useOriginalAudio = req.body?.useOriginalAudio !== false;
+
+    const id = crypto.randomUUID();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shinjuku-recjob-'));
+    const outputPath = path.join(tmpDir, 'recreation.mp4');
+    const filename =
+      aspect === '9:16'
+        ? `gojo-vs-sukuna-recreation-tiktok-9x16-${sizeMode}.mp4`
+        : `gojo-vs-sukuna-recreation-youtube-16x9-${sizeMode}.mp4`;
+
+    const job: ExportJob = {
+      id,
+      tmpDir,
+      inputPath: RENDER_SCRIPT_PATH,
+      outputPath,
+      filename,
+      status: 'processing',
+      progressPct: 1,
+      sizeBytes: 0,
+      createdAt: Date.now(),
+      listeners: new Set(),
+    };
+    exportJobs.set(id, job);
+
+    void runRecreationRenderer(
+      [
+        '--aspect',
+        aspect,
+        '--sizeMode',
+        sizeMode,
+        '--start',
+        startSec.toFixed(2),
+        '--end',
+        endSec.toFixed(2),
+        '--shake',
+        String(shake),
+        '--bw',
+        String(bw),
+        '--captions',
+        String(captions),
+        '--originalAudio',
+        String(useOriginalAudio),
+        '--audioSource',
+        SOURCE_VIDEO_PATH,
+        '--out',
+        outputPath,
+      ],
+      (pct) => {
+        if (pct !== job.progressPct && pct < 100) {
+          job.progressPct = pct;
+          notifyJob(job);
+        }
+      }
+    )
+      .then(() => {
+        job.sizeBytes = fs.statSync(outputPath).size;
+        job.progressPct = 100;
+        job.status = 'ready';
+        notifyJob(job);
+      })
+      .catch((err) => {
+        job.status = 'error';
+        job.error = err instanceof Error ? err.message : 'Recreation render failed.';
         notifyJob(job);
       });
 
@@ -530,52 +634,72 @@ async function startServer() {
     });
   });
 
-  // 6. Direct finished MP4 file download with exact Content-Length
+  // 6. Direct finished MP4 file download with HTTP Range & exact Content-Length
   app.get('/api/mp4-job/download/:jobId', (req, res) => {
     const job = exportJobs.get(req.params.jobId);
     if (!job || job.status !== 'ready' || !fs.existsSync(job.outputPath)) {
       res.status(404).json({ error: 'Finished MP4 is not ready or expired.' });
       return;
     }
-    const stat = fs.statSync(job.outputPath);
-    res.setHeader('Content-Type', 'video/mp4');
-    res.setHeader('Content-Length', String(stat.size));
-    res.setHeader('Content-Disposition', `attachment; filename="${job.filename}"`);
-    fs.createReadStream(job.outputPath).pipe(res);
+    res.sendFile(job.outputPath, {
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Content-Disposition': `attachment; filename="${job.filename}"`,
+        'Cache-Control': 'no-store',
+      },
+    });
   });
 
-  // Direct 1-click MP4 download endpoint (zero polling, zero 429s, WhatsApp/GitHub-ready ~8-9 MB)
+  // Direct MP4 download/stream endpoint — ALWAYS serves OUR recreated Shinjuku VFX anime video + Judas song
   app.get('/api/download-mp4', async (req, res) => {
-    if (!fs.existsSync(SOURCE_VIDEO_PATH)) {
-      res.status(404).json({ error: 'MP4 source not found.' });
-      return;
-    }
     const format = req.query.format === 'tiktok' ? 'tiktok' : 'youtube';
+    const inline = req.query.inline === '1';
     try {
-      const targetPath = format === 'tiktok' ? await ensureTikTokMp4Cached() : SOURCE_VIDEO_PATH;
+      let targetPath = RECREATION_16X9_PATH;
+      if (format === 'tiktok') {
+        targetPath = await ensureTikTokRecreationCached();
+      } else if (!fs.existsSync(RECREATION_16X9_PATH)) {
+        await runRecreationRenderer([
+          '--aspect',
+          '16:9',
+          '--sizeMode',
+          'compact',
+          '--audioSource',
+          SOURCE_VIDEO_PATH,
+          '--out',
+          RECREATION_16X9_PATH,
+        ]);
+      }
+
       const filename =
-        format === 'tiktok' ? 'gojo-vs-sukuna-tiktok-9x16.mp4' : 'gojo-vs-sukuna-youtube-16x9.mp4';
-      const stat = fs.statSync(targetPath);
-      res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Content-Length', String(stat.size));
-      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      fs.createReadStream(targetPath).pipe(res);
+        format === 'tiktok'
+          ? 'gojo-vs-sukuna-recreation-tiktok-9x16.mp4'
+          : 'gojo-vs-sukuna-recreation-youtube-16x9.mp4';
+      res.sendFile(targetPath, {
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${filename}"`,
+          'Cache-Control': 'no-store',
+        },
+      });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Download failed.' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Recreation download failed.' });
     }
   });
 
-  // Backward-compatible direct stream endpoint for "Download Original MP4" link
+  // Separate endpoint ONLY for downloading the user's original uploaded reference AMV
   app.get('/api/export-source-mp4', (_req, res) => {
     if (!fs.existsSync(SOURCE_VIDEO_PATH)) {
       res.status(404).json({ error: 'Source MP4 file not found.' });
       return;
     }
-    const stat = fs.statSync(SOURCE_VIDEO_PATH);
-    res.setHeader('Content-Type', 'video/mp4');
-    res.setHeader('Content-Length', String(stat.size));
-    res.setHeader('Content-Disposition', 'attachment; filename="gojo-vs-sukuna-full-amv.mp4"');
-    fs.createReadStream(SOURCE_VIDEO_PATH).pipe(res);
+    res.sendFile(SOURCE_VIDEO_PATH, {
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Content-Disposition': 'attachment; filename="gojo-vs-sukuna-original-reference.mp4"',
+        'Cache-Control': 'no-store',
+      },
+    });
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -594,11 +718,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Shinjuku VFX Studio listening on http://localhost:${PORT}`);
-    // Pre-warm audio & vertical TikTok MP4 in background so 1-click downloads start instantly
+    // Pre-warm Judas audio & native 9:16 TikTok VFX recreation in background
     if (fs.existsSync(SOURCE_VIDEO_PATH)) {
       setTimeout(() => {
         void ensureOriginalAudioExtracted().catch(() => {});
-        void ensureTikTokMp4Cached().catch(() => {});
+        void ensureTikTokRecreationCached().catch(() => {});
       }, 2000).unref();
     }
   });

@@ -19,14 +19,14 @@ export function TopBar({
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-white/10 bg-[#070709]/95 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-4 md:gap-8 px-4 md:px-6 py-3">
+      <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-2 md:gap-8 px-3 sm:px-6 py-3">
         <a
           href="#top"
           onClick={(e) => {
             e.preventDefault();
             onSelectView('player');
           }}
-          className="font-display text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          className="font-display text-base sm:text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0"
         >
           Shinjuku VFX Studio
         </a>
@@ -78,18 +78,32 @@ export function TopBar({
           </button>
         </nav>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              onSelectView('player');
+              onToggleReference();
+            }}
+            className={`md:hidden cursor-pointer rounded-lg border px-2 py-1.5 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+              showReference
+                ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                : 'border-white/15 bg-zinc-900 text-zinc-200'
+            }`}
+          >
+            {showReference ? 'Hide' : 'Video'}
+          </button>
           <button
             type="button"
             onClick={() => onSelectView(activeView === 'player' ? 'timeline' : 'player')}
-            className="md:hidden cursor-pointer rounded-lg border border-white/15 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 whitespace-nowrap shrink-0"
+            className="md:hidden cursor-pointer rounded-lg border border-white/15 bg-zinc-900 px-2 py-1.5 text-[11px] font-medium text-zinc-200 whitespace-nowrap shrink-0"
           >
-            {activeView === 'player' ? 'Breakdown' : 'Player'}
+            {activeView === 'player' ? 'Scenes' : 'Player'}
           </button>
           <button
             type="button"
             onClick={onOpenExportModal}
-            className="cursor-pointer rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-rose-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-500 whitespace-nowrap shrink-0"
+            className="cursor-pointer rounded-lg bg-rose-600 px-2.5 sm:px-4 py-1.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-white transition-colors hover:bg-rose-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-500 whitespace-nowrap shrink-0"
           >
             Export MP4
           </button>

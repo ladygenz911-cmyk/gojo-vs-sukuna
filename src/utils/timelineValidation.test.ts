@@ -9,6 +9,7 @@ import {
   getSceneProgress,
   verifyGaplessTimeline,
 } from './timelineValidation';
+import { isValidMp4Header } from './mp4Download';
 
 test('Phase 1 timeline covers 00:00.0 to 05:50.1 with zero gaps or overlaps', () => {
   const audit = verifyGaplessTimeline(TIMELINE_SCENES, TOTAL_DURATION_SEC);
@@ -52,4 +53,12 @@ test('computeCompactBitrates caps full 5m50s export strictly under 14 MB for Wha
   assert.ok(fullCompact.estimatedMb <= 14.0, `Expected <= 14 MB, got ${fullCompact.estimatedMb}`);
   const shortCompact = computeCompactBitrates(15, 'compact');
   assert.ok(shortCompact.estimatedMb <= 2.5, `Expected <= 2.5 MB for 15s, got ${shortCompact.estimatedMb}`);
+});
+
+test('isValidMp4Header accepts valid ftyp MP4 header and rejects HTML/truncated payloads', () => {
+  const validHeader = new Uint8Array([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  assert.equal(isValidMp4Header(validHeader, 8_500_000), true);
+  assert.equal(isValidMp4Header(validHeader, 12_000), false);
+  const htmlHeader = new TextEncoder().encode('<!doctype html>');
+  assert.equal(isValidMp4Header(htmlHeader, 8_500_000), false);
 });
